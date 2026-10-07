@@ -38,6 +38,29 @@ setInterval(
 );
 ```
 
+## Offline compositing (bake comments into a video)
+
+`tools/` renders comments over a video into an mp4 for batch use (instead of playing it in a browser). The comment layer is rasterised by this library on Chromium, so the output matches the player.
+
+Requires Node.js, Chromium (`BAKE_CHROMIUM`), ffmpeg and Vulkan (for wgpu).
+
+```bash
+node tools/bake.mjs --data comments.json --out /tmp/bake --from 0 --to 86300
+cd tools/compositor && cargo build --release
+node tools/encode-windowed.mjs --manifest /tmp/bake/manifest.json \
+  --input video.mp4 --output out.mp4 --overlay
+```
+
+Comments can be fetched from niconico with `tools/fetch-comments.mjs` (past logs included; those need a logged-in `user_session` cookie, passed via `NICONICO_SESSION` or `--session-file`. It fetches in small batches and resumes where it stopped; if the session expires (EXPIRED_TOKEN/UNAUTHORIZED) it stops immediately, so refresh the cookie and re-run the same command). Fetching, materializing and listing stream the log, so memory stays constant even for millions of comments; the encoder shrinks --window automatically so a window stays inside both the GPU sprite limit (--sprite-budget-gb, 0.75GB by default) and the memory budget (70% of RAM by default, also its ceiling) and says so (tune with --window/--jobs/--inflight/--sprite-budget-gb/--mem-budget-gb). A bake whose inputs (comment JSON, canvas, range) are unchanged is reused automatically (--rebake forces a fresh one, --manifest uses an existing one). The compositor packs one window's sprites into a single texture array, so an oversized window takes the driver down on integrated GPUs (measured on an Intel Iris Xe: 4.75GB per window fails, 1.05-2.5GB works); tools started by the webapp also run with a heap cap of 70% of RAM.
+
+```bash
+node tools/fetch-comments.mjs --video sm9 --out ~/comments --max 20000
+```
+
+`node tools/webapp.mjs` serves a small local UI (comment fetching, frame preview with a pixel-diff check, run, download); a finished fetch is loaded into the comment-JSON field automatically, and past runs are listed (done, failed, cancelled, interrupted) and keeps their outputs on disk (resume an interrupted fetch with 再開, which continues the same run so its count keeps growing, or use 使う to load what was fetched so far — the .jsonl is rebuilt into the pipeline .json); `tools/pixel-gate.mjs` compares a composited frame against the library's own render (0 diff on real data).
+
+When a frame saturates, the library picks fixed-comment positions with `Math.random()`, so independent instances disagree. The pipeline bakes the layout once and reuses it to stay reproducible.
+
 ## Sample
 
 [Sample](https://xpadev-net.github.io/niconicomments/sample/)

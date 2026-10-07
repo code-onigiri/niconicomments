@@ -78,6 +78,29 @@ document.addEventListener("visibilitychange", () => {
 });
 ```
 
+## オフライン合成（コメントを焼き込んだ動画を作る）
+
+`tools/` に、動画とコメントを合成して mp4 を書き出すツールがあります（ブラウザ再生ではなく一括書き出し用）。コメントの描画は Chromium 上のこのライブラリ自身が行うため、出力はプレイヤーと同一です。
+
+必要なもの: Node.js、Chromium（`BAKE_CHROMIUM`）、ffmpeg、Vulkan（wgpu 用）
+
+```bash
+node tools/bake.mjs --data comments.json --out /tmp/bake --from 0 --to 86300
+cd tools/compositor && cargo build --release
+node tools/encode-windowed.mjs --manifest /tmp/bake/manifest.json \
+  --input video.mp4 --output out.mp4 --overlay
+```
+
+コメントは `tools/fetch-comments.mjs` でニコニコから取得できます（過去ログ対応。過去ログはログイン済みの `user_session` cookie が必要で、`NICONICO_SESSION` か `--session-file` で渡します。少量ずつ取得し、途中で止めても続きから再開します。セッションが切れると (EXPIRED_TOKEN/UNAUTHORIZED) その場で中断するので、cookie を更新して同じコマンドを再実行してください）。取得・復元・一覧表示はログをストリーミング処理するのでメモリ使用量は一定です（数百万件でも数十MB）。エンコードは 1ウィンドウのスプライト量が上限（`--sprite-budget-gb`、既定 0.75GB）とメモリ予算（既定・上限とも **RAMの70%**）を超えないよう `--window` を自動で縮小し、その旨を警告します。コンポジタは1ウィンドウのスプライトを1つのテクスチャ配列にまとめるため、内蔵GPUでは大きすぎるウィンドウがドライバごと落とします（Intel Iris Xe 実測: 4.75GB/ウィンドウで失敗、1.05〜2.5GBは成功）。webapp が起動するツールにも CPU 側のヒープ上限（RAMの70%）を付けています。ベイクは入力（コメントJSON・キャンバス・vpos範囲）が前回と同じなら自動で再利用します（焼き直すには `--rebake`、既存の結果を使うなら `--manifest`）。
+
+```bash
+node tools/fetch-comments.mjs --video sm9 --out ~/comments --max 20000
+```
+
+`node tools/webapp.mjs` でローカルUI（コメント取得、フレームのプレビューと画素一致の確認、実行、ダウンロード）が使えます。取得が終わるとその結果がコメントJSON欄に自動で入り（別のデータで合成してしまう事故を防ぎます）、実行履歴（完了・失敗・中止・中断）も一覧でき、出力はジョブディレクトリに残ります（中断した取得は一覧の「再開」で続きから（同じ実行のまま件数が増えていきます）。中断時点までのコメントは一覧の「使う」でそのままコメントJSONとして使えます（`.jsonl` から `.json` を復元します）。`tools/pixel-gate.mjs` は合成結果をライブラリ自身の描画と比較します（実データで差分0）。
+
+画面が飽和した場合、ライブラリは固定コメントの位置を `Math.random()` で決めるためインスタンスごとに配置が変わります。このパイプラインは1回だけ焼いた配置を固定して使うことで再現性を確保しています。
+
 ## Sample
 
 [サンプル](https://xpadev-net.github.io/niconicomments/sample/)
