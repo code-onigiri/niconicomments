@@ -184,11 +184,26 @@ const processedTimelineComments = new WeakMap<IComment, WeakSet<Timeline>>();
 
 const MOVABLE_COLLISION_BUCKET_SIZE = 100;
 
+/** Per-comment values that used to be recomputed for every candidate pair. */
+type MovableCommentDerived = {
+  long: number;
+  width: number;
+  speed: number;
+  collisionRange: ReturnType<typeof getMovableCommentCollisionRange>;
+};
+
+/** One vpos bucket: comments in insertion order, each with its cached values. */
+type MovableCollisionBucket = {
+  comments: IComment[];
+  deriveds: MovableCommentDerived[];
+};
+
 type MovableCollisionIndex = {
-  buckets: Map<number, IComment[]>;
+  buckets: Map<number, MovableCollisionBucket>;
   durations: Set<number>;
   registeredComments: WeakSet<IComment>;
   pending: IComment[];
+  derived: WeakMap<IComment, MovableCommentDerived>;
 };
 
 const movableCollisionIndexes = new WeakMap<Collision, MovableCollisionIndex>();
@@ -201,6 +216,7 @@ const getMovableCollisionIndex = (collision: Collision) => {
     durations: new Set(),
     registeredComments: new WeakSet(),
     pending: [],
+    derived: new WeakMap(),
   };
   movableCollisionIndexes.set(collision, created);
   return created;
@@ -239,6 +255,33 @@ const getMovableCommentCollisionRange = (
   };
 };
 
+const getMovableCommentDerived = (
+  index: MovableCollisionIndex,
+  comment: IComment,
+  config: BaseConfig,
+): MovableCommentDerived => {
+  const cached = index.derived.get(comment);
+  if (cached) return cached;
+  // read through the getter: subclasses may override what "long" means
+  const long = comment.long;
+  const speed =
+    (config.commentDrawRange + comment.width * config.nakaCommentSpeedOffset) /
+    (long + 100);
+  const made: MovableCommentDerived = {
+    long,
+    width: comment.width,
+    speed,
+    collisionRange: getMovableCommentCollisionRange(
+      comment,
+      getMovableCommentActiveRange(comment),
+      config,
+      speed,
+    ),
+  };
+  index.derived.set(comment, made);
+  return made;
+};
+
 const forEachMovableCollisionBucket = (
   comment: IComment,
   callback: (bucket: number) => void,
@@ -254,23 +297,29 @@ const forEachMovableCollisionBucket = (
 const addMovableCollisionCommentToBuckets = (
   index: MovableCollisionIndex,
   comment: IComment,
+  config: BaseConfig,
 ) => {
+  const derived = getMovableCommentDerived(index, comment, config);
   forEachMovableCollisionBucket(comment, (bucket) => {
-    const comments = index.buckets.get(bucket);
-    if (comments) {
-      comments.push(comment);
+    const entry = index.buckets.get(bucket);
+    if (entry) {
+      entry.comments.push(comment);
+      entry.deriveds.push(derived);
     } else {
-      index.buckets.set(bucket, [comment]);
+      index.buckets.set(bucket, { comments: [comment], deriveds: [derived] });
     }
   });
 };
 
 // durations が1種類しかない間はバケットへの登録を遅延させ、
 // 異なる長さのコメントが現れて実際に候補検索が必要になった時点でまとめてバケット化する
-const flushPendingMovableCollisionComments = (index: MovableCollisionIndex) => {
+const flushPendingMovableCollisionComments = (
+  index: MovableCollisionIndex,
+  config: BaseConfig,
+) => {
   if (index.pending.length === 0) return;
   for (const comment of index.pending) {
-    addMovableCollisionCommentToBuckets(index, comment);
+    addMovableCollisionCommentToBuckets(index, comment, config);
   }
   index.pending = [];
 };
@@ -278,6 +327,7 @@ const flushPendingMovableCollisionComments = (index: MovableCollisionIndex) => {
 const registerMovableCollisionComment = (
   collision: Collision,
   comment: IComment,
+  config: BaseConfig,
 ) => {
   const index = getMovableCollisionIndex(collision);
   if (index.registeredComments.has(comment)) return;
@@ -287,27 +337,19 @@ const registerMovableCollisionComment = (
     index.pending.push(comment);
     return;
   }
-  flushPendingMovableCollisionComments(index);
-  addMovableCollisionCommentToBuckets(index, comment);
+  flushPendingMovableCollisionComments(index, config);
+  addMovableCollisionCommentToBuckets(index, comment, config);
 };
 
 const doMovableTrajectoriesIntersect = (
   comment: IComment,
-  commentCollisionRange: ReturnType<typeof getMovableCommentCollisionRange>,
-  commentSpeed: number,
+  commentDerived: MovableCommentDerived,
   candidate: IComment,
+  candidateDerived: MovableCommentDerived,
   config: BaseConfig,
 ) => {
-  const candidateSpeed =
-    (config.commentDrawRange +
-      candidate.width * config.nakaCommentSpeedOffset) /
-    (candidate.long + 100);
-  const candidateCollisionRange = getMovableCommentCollisionRange(
-    candidate,
-    getMovableCommentActiveRange(candidate),
-    config,
-    candidateSpeed,
-  );
+  const commentCollisionRange = commentDerived.collisionRange;
+  const candidateCollisionRange = candidateDerived.collisionRange;
   const sharedStart = Math.max(
     commentCollisionRange.start,
     candidateCollisionRange.start,
@@ -318,18 +360,23 @@ const doMovableTrajectoriesIntersect = (
   );
   if (sharedStart >= sharedEnd) return false;
 
-  const getCandidateLeftRelativeToComment = (vpos: number) =>
-    (vpos - comment.vpos + 100) * commentSpeed -
-    (vpos - candidate.vpos + 100) * candidateSpeed;
-  const relativeAtStart = getCandidateLeftRelativeToComment(sharedStart);
-  const relativeAtEnd = getCandidateLeftRelativeToComment(sharedEnd);
+  // Same arithmetic as before, just without rebuilding the closure (and the
+  // candidate's speed/range) for every pair.
+  const commentSpeed = commentDerived.speed;
+  const candidateSpeed = candidateDerived.speed;
+  const relativeAtStart =
+    (sharedStart - comment.vpos + 100) * commentSpeed -
+    (sharedStart - candidate.vpos + 100) * candidateSpeed;
+  const relativeAtEnd =
+    (sharedEnd - comment.vpos + 100) * commentSpeed -
+    (sharedEnd - candidate.vpos + 100) * candidateSpeed;
   const minRelativeLeft = Math.min(relativeAtStart, relativeAtEnd);
   const maxRelativeLeft = Math.max(relativeAtStart, relativeAtEnd);
   const padding = config.collisionPadding;
 
   return (
-    minRelativeLeft <= comment.width + padding &&
-    maxRelativeLeft >= -(candidate.width + padding)
+    minRelativeLeft <= commentDerived.width + padding &&
+    maxRelativeLeft >= -(candidateDerived.width + padding)
   );
 };
 
@@ -343,27 +390,24 @@ const getAnalyticMovableCollisionCandidates = (
   if (index.durations.size === 1 && index.durations.has(comment.long)) {
     return undefined;
   }
-  flushPendingMovableCollisionComments(index);
-  const commentRange = getMovableCommentActiveRange(comment);
-  const commentSpeed =
-    (config.commentDrawRange + comment.width * config.nakaCommentSpeedOffset) /
-    (comment.long + 100);
-  const commentCollisionRange = getMovableCommentCollisionRange(
-    comment,
-    commentRange,
-    config,
-    commentSpeed,
-  );
+  flushPendingMovableCollisionComments(index, config);
+  const commentDerived = getMovableCommentDerived(index, comment, config);
   const seen = new Set<IComment>();
   const candidates: IComment[] = [];
   forEachMovableCollisionBucket(comment, (bucket) => {
-    const bucketComments = index.buckets.get(bucket);
-    if (!bucketComments) return;
-    for (const candidate of bucketComments) {
+    const entry = index.buckets.get(bucket);
+    if (!entry) return;
+    const bucketComments = entry.comments;
+    const bucketDeriveds = entry.deriveds;
+    for (let i = 0; i < bucketComments.length; i += 1) {
+      const candidate = bucketComments[i] as IComment;
+      const candidateDerived = bucketDeriveds[i] as MovableCommentDerived;
+      // Same duration is covered by the sampled pass; the old filter decided the
+      // same thing, this only avoids the getter call per candidate pair.
       if (
-        seen.has(candidate) ||
         candidate === comment ||
-        candidate.long === comment.long
+        candidateDerived.long === commentDerived.long ||
+        seen.has(candidate)
       ) {
         continue;
       }
@@ -371,9 +415,9 @@ const getAnalyticMovableCollisionCandidates = (
       if (
         doMovableTrajectoriesIntersect(
           comment,
-          commentCollisionRange,
-          commentSpeed,
+          commentDerived,
           candidate,
+          candidateDerived,
           config,
         )
       ) {
@@ -1342,28 +1386,45 @@ const processMovableComment = (
     : getMovablePosY(comment, collision, beforeVpos, config, speed);
   const n = commentLong + 125;
   if (!isTimelineProcessed(timeline, comment)) {
+    const collisionRightIndex = collision.right;
+    const collisionLeftIndex = collision.left;
     for (let j = beforeVpos; j < n; j++) {
       const vpos = commentVpos + j;
       const leftPos = drawPadding + drawRange - (j + 100) * speed;
-      arrayPush(timeline, vpos, comment);
+      const timelineAt = timeline[vpos];
+      if (timelineAt) {
+        timelineAt.push(comment);
+      } else {
+        timeline[vpos] = [comment];
+      }
       touchedTimeline?.add(vpos);
       if (
         leftPos + commentWidth + collisionPadding >= collisionRight &&
         leftPos <= collisionRight
       ) {
-        arrayPush(collision.right, vpos, comment);
+        const rightAt = collisionRightIndex[vpos];
+        if (rightAt) {
+          rightAt.push(comment);
+        } else {
+          collision.right[vpos] = [comment];
+        }
       }
       if (
         leftPos + commentWidth + collisionPadding >= collisionLeft &&
         leftPos <= collisionLeft
       ) {
-        arrayPush(collision.left, vpos, comment);
+        const leftAt = collisionLeftIndex[vpos];
+        if (leftAt) {
+          leftAt.push(comment);
+        } else {
+          collision.left[vpos] = [comment];
+        }
       }
     }
     markTimelineProcessed(timeline, comment);
   }
   comment.posY = posY;
-  registerMovableCollisionComment(collision, comment);
+  registerMovableCollisionComment(collision, comment, config);
 };
 
 const getFixedPosY = (
@@ -1466,14 +1527,31 @@ const getMovablePosY = (
  * @param config インスタンス設定
  * @returns 現在地、更新されたか、終了すべきか
  */
+type CollisionProbe = {
+  currentPos: number;
+  isChanged: boolean;
+  isBreak: boolean;
+};
+
+/** Reused by every getPosY call: it runs millions of times per pre-render. */
+const probe: CollisionProbe = {
+  currentPos: 0,
+  isChanged: false,
+  isBreak: false,
+};
+
 const getPosY = (
   _currentPos: number,
   targetComment: IComment,
   collision: IComment[] | undefined,
   config: BaseConfig,
-): { currentPos: number; isChanged: boolean; isBreak: boolean } => {
-  if (!collision)
-    return { currentPos: _currentPos, isChanged: false, isBreak: false };
+): CollisionProbe => {
+  if (!collision) {
+    probe.currentPos = _currentPos;
+    probe.isChanged = false;
+    probe.isBreak = false;
+    return probe;
+  }
   let currentPos = _currentPos;
   let isChanged = false;
   const targetIndex = targetComment.index;
@@ -1504,14 +1582,20 @@ const getPosY = (
               Math.random() * (canvasHeight - targetHeight),
             );
           }
-          return { currentPos, isChanged: true, isBreak: true };
+          probe.currentPos = currentPos;
+          probe.isChanged = true;
+          probe.isBreak = true;
+          return probe;
         }
         continue restart;
       }
     }
     break;
   }
-  return { currentPos, isChanged, isBreak: false };
+  probe.currentPos = currentPos;
+  probe.isChanged = isChanged;
+  probe.isBreak = false;
+  return probe;
 };
 
 /**
