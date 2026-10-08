@@ -336,6 +336,11 @@ async function runEncode(job, cfg) {
     String(cfg.width),
     "--height",
     String(cfg.height),
+    // Sprites are rasterised from the comment text and its style, so a re-bake
+    // after a few new comments reuses them; the cache lives beside the jobs and
+    // can simply be deleted (it grows with the number of distinct comments).
+    "--sprite-cache",
+    join(workDir, "sprite-cache"),
   ];
   if (cfg.overlay) args.push("--overlay");
   const child = spawn(node, [...childHeapCap, ...args], {

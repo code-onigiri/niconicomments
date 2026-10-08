@@ -38,7 +38,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { totalmem } from "node:os";
+import { cpus, totalmem } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 const argv = process.argv.slice(2);
@@ -161,6 +161,18 @@ if (!manifestPath) {
   }
   const probe = await probeVideo();
   const total = probe.frames;
+  // Rasterising the sprites is one PNG encode per sprite on one thread, so split
+  // it over a few Chromium processes by default. The merged manifest is the same
+  // one a single-page bake writes, so `--pages` is not part of the reuse key
+  // (changing it can reuse an existing bake), while `--seed` is: it moves the
+  // layout's saturated-row tie-break.
+  const pages = Math.max(
+    1,
+    Math.floor(
+      Number(opt.get("pages") ?? Math.min(3, Math.max(1, cpus().length - 2))),
+    ),
+  );
+  const seed = opt.has("seed") ? String(opt.get("seed")) : null;
   const bakeArgs = [
     resolve("tools/bake.mjs"),
     "--data",
@@ -177,7 +189,12 @@ if (!manifestPath) {
     String(probe.width),
     "--height",
     String(probe.height),
+    "--pages",
+    String(pages),
   ];
+  if (seed !== null) bakeArgs.push("--seed", seed);
+  const spriteCache = opt.get("sprite-cache");
+  if (spriteCache) bakeArgs.push("--sprite-cache", spriteCache);
   // The bake only depends on the comment data, the canvas and the vpos range, so
   // a matching bake from an earlier run can be reused as-is: that is minutes saved
   // whenever only the encode settings change. --rebake forces a fresh one.
@@ -191,6 +208,7 @@ if (!manifestPath) {
     width: String(probe.width),
     height: String(probe.height),
     frames: "none",
+    seed,
   };
   const markerPath = join(bakeDir, "bake-inputs.json");
   const reusable =
@@ -213,7 +231,7 @@ if (!manifestPath) {
     );
   } else {
     console.error(
-      `baking the whole video once (${total} frames, canvas ${probe.width}x${probe.height})…`,
+      `baking the whole video once (${total} frames, canvas ${probe.width}x${probe.height}, ${pages} pages)…`,
     );
     const t = performance.now();
     await run(process.execPath, bakeArgs);

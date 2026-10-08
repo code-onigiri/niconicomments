@@ -9,6 +9,8 @@
  * Usage:
  *   node tools/bake.mjs --data docs/sample/commentdata/3.json --out /tmp/bake/3 \
  *     --from 3722 --to 3732 --frames 3722
+ *   node tools/bake.mjs --data big.json --out /tmp/bake/big --from 0 --to 26000 \
+ *     --pages 6 --frames none
  *   node tools/compositor/... (Rust) --manifest /tmp/bake/3/manifest.json --frame 3722 --out /tmp/out.png
  *   node tools/pixel-gate.mjs --reference /tmp/bake/3/reference/frame_3722.png \
  *     --candidate /tmp/out.png --diff /tmp/diff.png
@@ -16,7 +18,21 @@
  * Environment: BAKE_CHROMIUM may point at a Chromium executable when Playwright's
  * managed browser cannot run on this host.
  */
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  copyFileSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { totalmem } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { chromium } from "@playwright/test";
 import { normalizeInput } from "./normalize-input.mjs";
@@ -37,10 +53,18 @@ if (
   (!inspect && (!outDir || !Number.isFinite(from) || !Number.isFinite(to)))
 ) {
   console.error(
-    "usage: node tools/bake.mjs --data <comments.json> --out <dir> --from <vpos> --to <vpos> [--frames 3722,3730|none] [--background #000000] [--width 1920] [--height 1080] [--executable <chromium>] [--chunk 100]\n       node tools/bake.mjs --data <comments.json> --inspect [--from <vpos>]",
+    "usage: node tools/bake.mjs --data <comments.json> --out <dir> --from <vpos> --to <vpos> [--frames 3722,3730|none] [--background #000000] [--width 1920] [--height 1080] [--executable <chromium>] [--chunk 100] [--pages 1] [--seed 1] [--sprite-cache <dir>]\n       node tools/bake.mjs --data <comments.json> --inspect [--from <vpos>]",
   );
   process.exit(2);
 }
+// Glyph rasterisation is one PNG encode per sprite, and Chromium encodes them on
+// one thread. `--pages N` therefore runs N bakes that each construct the whole
+// library (the layout has to come from the full input) but rasterise only their
+// share of the window's comments, then merges the parts in comment order. The
+// merged manifest is byte-identical to the single-page one.
+const pages = Math.max(1, Math.floor(Number(opt.get("pages") ?? 1)));
+// Internal switch of the parent→child handoff; not meant to be passed by hand.
+const sliceIndex = opt.has("slice") ? Number(opt.get("slice")) : -1;
 const fromVpos = Number.isFinite(from) ? from : 0;
 const toVpos = Number.isFinite(to) ? to : fromVpos + 1;
 const width = Number(opt.get("width") ?? 1920);
@@ -52,6 +76,14 @@ const frames = (opt.get("frames") ?? "")
   .split(",")
   .filter((v) => v.length > 0)
   .map(Number);
+// Optional: pins the layout's tie-breaking randomness (the library draws a random
+// column when every row is saturated), so two bakes of the same input compare byte
+// for byte. Off by default, which leaves the library's own behaviour untouched.
+const seed = opt.has("seed") ? Number(opt.get("seed")) : Number.NaN;
+// Optional: a directory of already-rasterised sprites. A sprite is one PNG encode,
+// and re-baking after a few new comments is otherwise a full re-rasterise, so the
+// cache turns a re-run into the layout plus a link per sprite.
+const spriteCache = opt.get("sprite-cache");
 
 const normalized = normalizeInput(JSON.parse(readFileSync(dataPath, "utf8")));
 for (const note of normalized.notes) console.error(`注意: ${note}`);
@@ -69,6 +101,218 @@ if (!inspect) {
   mkdirSync(join(outDir, "reference"), { recursive: true });
 }
 
+// Parent of a parallel bake: it rasterises nothing itself, so it never opens a
+// browser. Each child constructs the library from the whole input (the layout is
+// global) and rasterises its share of the window's comments; the parts are then
+// merged in comment order so the merged manifest is byte-identical to the one a
+// single-page bake writes.
+if (pages > 1 && sliceIndex < 0 && !inspect) {
+  const childHeapMb = (() => {
+    const explicit = process.execArgv
+      .find((a) => a.startsWith("--max-old-space-size="))
+      ?.split("=")[1];
+    const total = explicit
+      ? Number(explicit)
+      : Math.floor((totalmem() / 1048576) * 0.7);
+    return Math.max(512, Math.floor(total / pages));
+  })();
+  const childArgs = (dir, index) => {
+    const args = [
+      `--max-old-space-size=${childHeapMb}`,
+      process.argv[1],
+      "--data",
+      dataPath,
+      "--out",
+      dir,
+      "--from",
+      String(fromVpos),
+      "--to",
+      String(toVpos),
+      "--width",
+      String(width),
+      "--height",
+      String(height),
+      "--background",
+      background,
+      "--chunk",
+      String(chunkSize),
+      "--pages",
+      String(pages),
+      "--slice",
+      String(index),
+      // Only the first child keeps the run that renders the reference frames.
+      "--frames",
+      index === 0 ? (opt.get("frames") ?? "") : "none",
+    ];
+    const executable = opt.get("executable");
+    if (executable) args.push("--executable", executable);
+    if (Number.isFinite(seed)) args.push("--seed", String(seed));
+    if (spriteCache) args.push("--sprite-cache", spriteCache);
+    return args;
+  };
+  const started = performance.now();
+  const parts = await Promise.all(
+    Array.from(
+      { length: pages },
+      (_, index) =>
+        new Promise((resolvePromise) => {
+          const dir = join(outDir, `part_${index}`);
+          const child = spawn(process.execPath, childArgs(dir, index), {
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          let out = "";
+          let err = "";
+          child.stdout.on("data", (d) => {
+            out += d;
+          });
+          child.stderr.on("data", (d) => {
+            err += d;
+          });
+          child.on("close", (code) =>
+            resolvePromise({ index, dir, code, out, err }),
+          );
+        }),
+    ),
+  );
+  const partsManifests = [];
+  for (const part of parts) {
+    if (part.code !== 0) {
+      process.stderr.write(part.err.slice(-2000));
+      console.error(
+        `エラー: 並列ベイク part_${part.index} が exit ${part.code} で失敗しました`,
+      );
+      process.exit(1);
+    }
+    partsManifests.push(
+      JSON.parse(readFileSync(join(part.dir, "manifest.json"), "utf8")),
+    );
+  }
+
+  // Every child lays out the same window from the same input, so everything but
+  // the sprites has to agree. A mismatch means the layout is not deterministic
+  // and merging would quietly produce a different manifest.
+  const head = partsManifests[0];
+  for (const [index, part] of partsManifests.entries()) {
+    for (const field of [
+      "canvas",
+      "background",
+      "vposRange",
+      "scale",
+      "config",
+      "frames",
+    ]) {
+      if (JSON.stringify(part[field]) !== JSON.stringify(head[field])) {
+        console.error(
+          `エラー: part_${index} の ${field} が part_0 と違います（レイアウトが決定的でありません）`,
+        );
+        process.exit(1);
+      }
+    }
+  }
+
+  // Sprite ids are handed out in first-seen order, exactly like the single-page
+  // loop that walks the same comments, so the merged ids (and file names) match.
+  const sprites = [];
+  const globalIds = new Map();
+  const moves = [];
+  const comments = [];
+  let pngBytes = 0;
+  let bakeCpuMs = 0;
+  let spanChecked = 0;
+  let spanMismatch = 0;
+  let referenceFrames = [];
+  for (const [index, part] of partsManifests.entries()) {
+    for (let k = 0; k < part.sprites.length; k += 1) {
+      const key = part.spriteKeys[k];
+      let id = globalIds.get(key);
+      if (id === undefined) {
+        id = sprites.length;
+        globalIds.set(key, id);
+        const { w, h, fileW, fileH, padX, padY } = part.sprites[k];
+        sprites.push({
+          id,
+          file: `sprites/${id}.png`,
+          w,
+          h,
+          fileW,
+          fileH,
+          padX,
+          padY,
+        });
+        const from = join(parts[index].dir, part.sprites[k].file);
+        moves.push([from, join(outDir, `sprites/${id}.png`)]);
+        pngBytes += statSync(from).size;
+      }
+    }
+    for (const comment of part.comments) {
+      const { key, sprite, ...rest } = comment;
+      // A comment whose sprite another child baked has no local id here, and a
+      // comment whose getTextImage() came back empty never gets one at all.
+      const id = sprite < 0 ? undefined : globalIds.get(key);
+      comments.push(
+        id === undefined
+          ? { ...rest, sprite: -1, paddingTop: 0 }
+          : { ...rest, sprite: id },
+      );
+    }
+    // A child's stdout is only its stats object (every other message goes to
+    // stderr); it is pretty-printed across several lines.
+    const childStats = JSON.parse(parts[index].out.trim());
+    bakeCpuMs += childStats.bakeMs ?? 0;
+    spanChecked += childStats.spanChecked ?? 0;
+    spanMismatch += childStats.spanMismatch ?? 0;
+    if (index === 0) referenceFrames = childStats.referenceFrames ?? [];
+  }
+  for (const [from, to] of moves) renameSync(from, to);
+  for (const vpos of referenceFrames) {
+    const from = join(parts[0].dir, `reference/frame_${vpos}.png`);
+    if (existsSync(from)) {
+      renameSync(from, join(outDir, `reference/frame_${vpos}.png`));
+    }
+  }
+
+  const manifest = {
+    version: 1,
+    canvas: head.canvas,
+    background: head.background,
+    vposRange: head.vposRange,
+    scale: head.scale,
+    config: head.config,
+    sprites,
+    comments,
+    frames: head.frames,
+  };
+  writeFileSync(join(outDir, "manifest.json"), `${JSON.stringify(manifest)}\n`);
+  for (const part of parts) rmSync(part.dir, { recursive: true, force: true });
+
+  const stats = {
+    data: dataPath,
+    out: outDir,
+    range: [fromVpos, toVpos],
+    inputFormat: normalized.detected,
+    pages,
+    commentsInWindow: comments.length,
+    commentsWithSprite: comments.filter((c) => c.sprite >= 0).length,
+    sprites: sprites.length,
+    spritePngBytes: pngBytes,
+    spriteTotalPixels: sprites.reduce((sum, s) => sum + s.w * s.h, 0),
+    bakeMs: Math.round(performance.now() - started),
+    bakeCpuMs: Math.round(bakeCpuMs),
+    referenceFrames,
+    spanChecked,
+    spanMismatch,
+    frameStates: head.frames.length,
+  };
+  console.log(JSON.stringify(stats, null, 1));
+  if (spanMismatch > 0) {
+    console.error(
+      `ERROR: tStart/tEnd replication disagreed with the timeline for ${spanMismatch}/${spanChecked} sampled comments`,
+    );
+    process.exit(1);
+  }
+  process.exit(0);
+}
+
 const browser = await chromium.launch({
   executablePath:
     opt.get("executable") ?? process.env.BAKE_CHROMIUM ?? undefined,
@@ -81,8 +325,20 @@ await page.addScriptTag({ path: bundlePath });
 
 /** Constructs the library instance and derives the window's active comments. */
 const prepared = await page.evaluate(
-  ({ json, fmt, fromVpos, toVpos, w, h, bg, wantInspect }) => {
+  ({ json, fmt, fromVpos, toVpos, w, h, bg, wantInspect, seed }) => {
     const utils = NiconiComments.internal.utils;
+    if (seed !== null) {
+      // mulberry32: the layout draws a random column when every row is saturated,
+      // and pinning it makes `--pages 1` and `--pages N` comparable byte for byte.
+      let a = seed >>> 0;
+      Math.random = () => {
+        a = (a + 0x6d2b79f5) >>> 0;
+        let t = a;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
     const canvas = document.createElement("canvas");
     canvas.width = w;
     canvas.height = h;
@@ -206,6 +462,13 @@ const prepared = await page.evaluate(
       configWidth: config.canvasWidth,
       configHeight: config.canvasHeight,
     };
+    // What actually decides a sprite's pixels: the library's own cache key (style
+    // + text) plus the layout-derived size it is rasterised at. The key alone is
+    // not enough - the same comment can be drawn at a different char size after
+    // the layout shifts, which is a different sprite.
+    const rasterKeys = comments.map(
+      (c) => `${c.cacheKey}\u0000${c.comment.width}\u0000${c.comment.height}`,
+    );
     const entries = comments.map((c) => {
       const s = span(c);
       const isNaka = c.loc === "naka";
@@ -287,6 +550,7 @@ const prepared = await page.evaluate(
     return {
       background: toRgba(bg),
       entries,
+      rasterKeys,
       states,
       spanChecked,
       spanMismatch,
@@ -305,6 +569,7 @@ const prepared = await page.evaluate(
     w: width,
     h: height,
     bg: background,
+    seed: Number.isFinite(seed) ? seed : null,
   },
 );
 
@@ -325,50 +590,144 @@ if (inspect) {
   process.exit(0);
 }
 
+// Sprite cache: a file is named after everything that decides its pixels (the
+// library's key plus the config-space size it is rasterised at), inside a
+// directory named after the bundle, so a library update cannot reuse stale
+// pixels. `--pages` children share the same cache.
+let cacheDir = null;
+let cacheKnown = null;
+const cacheHash = new Array(prepared.matchesCommentCount).fill(null);
+const cachePath = new Array(prepared.matchesCommentCount).fill(null);
+if (spriteCache) {
+  const bundleHash = createHash("sha1")
+    .update(readFileSync(bundlePath))
+    .digest("hex")
+    .slice(0, 12);
+  cacheDir = join(resolve(spriteCache), bundleHash);
+  mkdirSync(cacheDir, { recursive: true });
+  // One listing instead of a stat per comment: a warm cache has to stay cheap.
+  cacheKnown = new Set(readdirSync(cacheDir));
+  for (let i = 0; i < prepared.matchesCommentCount; i += 1) {
+    const key = prepared.rasterKeys[i];
+    if (!key) continue;
+    cacheHash[i] = createHash("sha1").update(key).digest("hex").slice(0, 20);
+    cachePath[i] = join(cacheDir, `${cacheHash[i]}.png`);
+  }
+}
+const isCached = (index) =>
+  cacheHash[index] !== null && cacheKnown.has(`${cacheHash[index]}.png`);
+
 // Sprites: bake in chunks so no single CDP payload gets huge.
+// A `--slice` child rasterises only its share of the window's comments and
+// records which comment key each of its local sprite ids belongs to; the parent
+// maps them back into the comment order the single-page bake would have used.
+const sliceFrom =
+  sliceIndex < 0
+    ? 0
+    : Math.floor((sliceIndex * prepared.matchesCommentCount) / pages);
+const sliceTo =
+  sliceIndex < 0
+    ? prepared.matchesCommentCount
+    : Math.floor(((sliceIndex + 1) * prepared.matchesCommentCount) / pages);
 const spriteIds = new Map();
+const spriteKeys = [];
 const sprites = [];
 let pngBytes = 0;
 const bakeStarted = performance.now();
-for (let start = 0; start < prepared.matchesCommentCount; start += chunkSize) {
-  const end = Math.min(start + chunkSize, prepared.matchesCommentCount);
+for (let start = sliceFrom; start < sliceTo; start += chunkSize) {
+  const end = Math.min(start + chunkSize, sliceTo);
+  // Which of this chunk's comments can be linked from the cache instead of being
+  // encoded again. The page still draws them (that is where the padding comes
+  // from), it just skips the PNG encode.
+  const reuse =
+    cacheDir === null
+      ? null
+      : Array.from({ length: end - start }, (_, k) => isCached(start + k));
   const chunk = await page.evaluate(
-    ({ startIndex, endIndex }) => {
+    ({ startIndex, endIndex, reuse }) => {
       const { comments, emitted } = window.__bake;
       const out = [];
       for (let i = startIndex; i < endIndex; i += 1) {
         const c = comments[i];
         if (emitted.has(c.cacheKey)) {
-          out.push({ key: c.cacheKey, data: null, pad: null, size: null });
+          out.push({
+            index: i,
+            key: c.cacheKey,
+            data: null,
+            pad: null,
+            size: null,
+          });
           continue;
         }
         emitted.add(c.cacheKey);
         const image = c.getTextImage();
         if (!image) {
-          out.push({ key: c.cacheKey, data: null, pad: null, size: null });
+          out.push({
+            index: i,
+            key: c.cacheKey,
+            data: null,
+            pad: null,
+            size: null,
+          });
+          continue;
+        }
+        const pad = image.getImagePadding();
+        const size = image.getSize();
+        if (reuse?.[i - startIndex]) {
+          out.push({
+            index: i,
+            key: c.cacheKey,
+            data: null,
+            cached: true,
+            pad,
+            size,
+          });
           continue;
         }
         out.push({
+          index: i,
           key: c.cacheKey,
           data: image.canvas.toDataURL("image/png"),
-          pad: image.getImagePadding(),
-          size: image.getSize(),
+          pad,
+          size,
         });
       }
       return out;
     },
-    { startIndex: start, endIndex: end },
+    { startIndex: start, endIndex: end, reuse },
   );
   for (const item of chunk) {
-    if (item.data === null) continue;
+    if (item.data === null && item.cached !== true) continue;
     if (!spriteIds.has(item.key)) {
       const id = sprites.length;
       spriteIds.set(item.key, id);
-      const base64 = item.data.slice(item.data.indexOf(",") + 1);
+      spriteKeys.push(item.key);
       const file = `sprites/${id}.png`;
-      mkdirSync(dirname(join(outDir, file)), { recursive: true });
-      writeFileSync(join(outDir, file), Buffer.from(base64, "base64"));
-      pngBytes += Buffer.byteLength(base64, "base64");
+      const target = join(outDir, file);
+      mkdirSync(dirname(target), { recursive: true });
+      if (item.cached === true) {
+        try {
+          linkSync(cachePath[item.index], target);
+        } catch {
+          copyFileSync(cachePath[item.index], target);
+        }
+        pngBytes += statSync(target).size;
+      } else {
+        const base64 = item.data.slice(item.data.indexOf(",") + 1);
+        writeFileSync(target, Buffer.from(base64, "base64"));
+        pngBytes += Buffer.byteLength(base64, "base64");
+        const hash = cacheHash[item.index];
+        if (hash !== null) {
+          // A second link in the cache, so throwing the bake directory away does
+          // not take the cached copy with it.
+          try {
+            linkSync(target, join(cacheDir, `${hash}.png`));
+          } catch {
+            copyFileSync(target, join(cacheDir, `${hash}.png`));
+          }
+          cacheKnown.add(`${hash}.png`);
+        }
+      }
       const fileW = item.size.width + item.pad * 2;
       const fileH = item.size.height + item.pad * 2;
       sprites.push({
@@ -389,9 +748,14 @@ for (let start = 0; start < prepared.matchesCommentCount; start += chunkSize) {
 }
 const bakeMs = performance.now() - bakeStarted;
 
-const comments = prepared.entries.map((e) => {
+const comments = prepared.entries.slice(sliceFrom, sliceTo).map((e) => {
   const id = spriteIds.get(e.key);
   const { key, ...rest } = e;
+  if (sliceIndex >= 0) {
+    // A child keeps the key: a comment whose sprite another child rasterised
+    // has no local id here, and only the key can be mapped back.
+    return { ...rest, key, sprite: id === undefined ? -1 : id };
+  }
   void key;
   if (id === undefined) return { ...rest, sprite: -1, paddingTop: 0 };
   return { ...rest, sprite: id };
@@ -451,6 +815,9 @@ const manifest = {
   comments,
   frames: prepared.states,
 };
+// Only a `--slice` child needs it: it is how the parent maps the child's local
+// sprite ids back onto the global ones.
+if (sliceIndex >= 0) manifest.spriteKeys = spriteKeys;
 writeFileSync(join(outDir, "manifest.json"), `${JSON.stringify(manifest)}\n`);
 
 await browser.close();
