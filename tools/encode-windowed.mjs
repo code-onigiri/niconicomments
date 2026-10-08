@@ -29,6 +29,7 @@
  * COMPOSITOR (compositor binary path).
  */
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -172,7 +173,13 @@ if (!manifestPath) {
       Number(opt.get("pages") ?? Math.min(3, Math.max(1, cpus().length - 2))),
     ),
   );
-  const seed = opt.has("seed") ? String(opt.get("seed")) : null;
+  // The library picks a random column when every row is saturated, so without a
+  // pinned seed every re-bake moves comments around and nothing downstream can be
+  // reused (and a bake whose inputs changed would look different for no visible
+  // reason). The pipeline therefore pins it; --seed 0 keeps the library's own
+  // randomness.
+  const seed = String(opt.get("seed") ?? 1);
+  const useSeed = seed !== "0";
   const bakeArgs = [
     resolve("tools/bake.mjs"),
     "--data",
@@ -192,7 +199,7 @@ if (!manifestPath) {
     "--pages",
     String(pages),
   ];
-  if (seed !== null) bakeArgs.push("--seed", seed);
+  if (useSeed) bakeArgs.push("--seed", seed);
   const spriteCache = opt.get("sprite-cache");
   if (spriteCache) bakeArgs.push("--sprite-cache", spriteCache);
   // The bake only depends on the comment data, the canvas and the vpos range, so
@@ -208,7 +215,7 @@ if (!manifestPath) {
     width: String(probe.width),
     height: String(probe.height),
     frames: "none",
-    seed,
+    seed: useSeed ? seed : null,
   };
   const markerPath = join(bakeDir, "bake-inputs.json");
   const reusable =
@@ -349,14 +356,61 @@ console.log(
 
 const started = performance.now();
 
+// A window's segment is a pure function of what it draws (the geometry plus what
+// each comment is drawn as), of the video, and of the two binaries, so an
+// unchanged window can reuse the mp4 it produced last time. bake-meta.json
+// carries the per-comment raster key - without it a comment whose text changed
+// inside the same box would look unchanged.
+const segmentCache = opt.get("segment-cache")
+  ? resolve(opt.get("segment-cache"))
+  : null;
+let segmentBase = null;
+let metaSpriteKeys = null;
+if (segmentCache) {
+  const metaPath = join(manifestDir, "bake-meta.json");
+  if (!existsSync(metaPath)) {
+    console.error(
+      "注意: bake-meta.json が無いので --segment-cache は使いません（ベイクを現行版の bake.mjs で焼き直してください）",
+    );
+  } else {
+    const meta = JSON.parse(readFileSync(metaPath, "utf8"));
+    const compositorStat = statSync(compositor);
+    const inputStat = statSync(input);
+    metaSpriteKeys = meta.spriteKeys ?? null;
+    if (metaSpriteKeys === null) {
+      console.error(
+        "注意: bake-meta.json に spriteKeys がないため --segment-cache は使いません",
+      );
+    } else {
+      mkdirSync(segmentCache, { recursive: true });
+      segmentBase = JSON.stringify({
+        version: 1,
+        bundle: meta.bundle ?? null,
+        compositor: [compositorStat.size, compositorStat.mtimeMs],
+        video: [resolve(input), inputStat.size, inputStat.mtimeMs],
+        overlay,
+        windowFrames,
+        totalFrames,
+        fps,
+        canvas: manifest.canvas,
+      });
+    }
+  }
+}
+
 // Split the single-layout manifest per window (sprite ids are preserved, so the
 // compositor's id → slot lookup stays valid; only the referenced subset ships).
 let splitComments = 0;
 let splitSprites = 0;
 for (const w of windowList) {
-  const comments = manifest.comments.filter(
-    (c) => c.tStart < w.vposTo && c.tEnd > w.vposFrom,
-  );
+  const commentIndexes = [];
+  const comments = [];
+  for (const [i, c] of manifest.comments.entries()) {
+    if (c.tStart < w.vposTo && c.tEnd > w.vposFrom) {
+      comments.push(c);
+      commentIndexes.push(i);
+    }
+  }
   const needed = new Set(
     comments.filter((c) => c.sprite >= 0).map((c) => c.sprite),
   );
@@ -393,6 +447,35 @@ for (const w of windowList) {
   w.spriteBytes = sprites.reduce((sum, s) => sum + s.w * s.h * 4, 0);
   splitComments += comments.length;
   splitSprites += sprites.length;
+  if (segmentBase !== null) {
+    // Keyed by what each comment is drawn as, not by sprite ids: adding one comment
+    // renumbers the sprites after it, which says nothing about this window.
+    const spriteById = new Map(sprites.map((s) => [s.id, s]));
+    const key = createHash("sha256")
+      .update(segmentBase)
+      .update(
+        JSON.stringify({
+          vposRange: { from: w.vposFrom, to: w.vposTo },
+          background: manifest.background,
+          comments: comments.map((c, k) => {
+            const s = c.sprite < 0 ? null : spriteById.get(c.sprite);
+            return {
+              ...c,
+              sprite: undefined,
+              spriteKey: metaSpriteKeys[commentIndexes[k]] ?? null,
+              spriteBox: s
+                ? [s.fileW, s.fileH, s.padX, s.padY, s.w, s.h]
+                : null,
+            };
+          }),
+          frames,
+        }),
+      )
+      .digest("hex")
+      .slice(0, 24);
+    w.segmentFile = join(segmentCache, `${key}.mp4`);
+    w.reused = existsSync(w.segmentFile);
+  }
 }
 const splitWallMs = performance.now() - started;
 
@@ -429,7 +512,19 @@ let done = 0;
 const encoded = await pool(windowList, jobs, async (w) => {
   await acquire(w.spriteBytes);
   try {
-    const seg = join(workDir, `seg_${String(w.index).padStart(4, "0")}.mp4`);
+    if (w.reused) {
+      done += 1;
+      console.error(
+        `encode ${done}/${windowList.length} window=${w.index} frames=${w.count} 再利用（同じ内容の窓）`,
+      );
+      return { ...w, segment: w.segmentFile, encode: { frames: w.count } };
+    }
+    // A cache target is written through a temporary name: a segment that was cut
+    // short must never be picked up later as a finished one. It has to keep the
+    // .mp4 extension - that is how ffmpeg picks the muxer.
+    const seg = w.segmentFile
+      ? `${w.segmentFile}.part-${process.pid}.mp4`
+      : join(workDir, `seg_${String(w.index).padStart(4, "0")}.mp4`);
     const args = [
       "--manifest",
       join(w.dir, "manifest.json"),
@@ -454,12 +549,13 @@ const encoded = await pool(windowList, jobs, async (w) => {
     if (opt.get("inflight")) args.push("--inflight", opt.get("inflight"));
     if (overlay) args.push("--overlay");
     const { out } = await run(compositor, args);
+    if (w.segmentFile) renameSync(seg, w.segmentFile);
     const stats = lastJson(out);
     done += 1;
     console.error(
       `encode ${done}/${windowList.length} window=${w.index} frames=${stats.frames} fps=${(1000 / stats.perFrameMs.avg).toFixed(1)} spriteGB=${(w.spriteBytes / 1024 ** 3).toFixed(2)}`,
     );
-    return { ...w, segment: seg, encode: stats };
+    return { ...w, segment: w.segmentFile ?? seg, encode: stats };
   } finally {
     release(w.spriteBytes);
   }
@@ -555,18 +651,25 @@ console.log(
     splitWallMs: Math.round(splitWallMs),
     encodeWallMs: Math.round(encodeWallMs),
     totalWallMs: Math.round(totalWallMs),
-    encodeAggregateFps: +((1000 * framesRendered) / encodeWallMs).toFixed(2),
+    encodeAggregateFps:
+      encodeWallMs > 1
+        ? +((1000 * framesRendered) / encodeWallMs).toFixed(2)
+        : null,
     overallAggregateFps: +((1000 * framesRendered) / totalWallMs).toFixed(2),
     splitCommentRefs: splitComments,
     splitSpriteRefs: splitSprites,
+    reusedWindows: encoded.filter((w) => w.reused === true).length,
     perWindow: encoded.map((w) => ({
       index: w.index,
       frames: w.encode.frames,
       comments: w.commentCount,
       sprites: w.spriteCount,
       spriteRawGb: +(w.spriteBytes / 1024 ** 3).toFixed(2),
-      fps: +(1000 / w.encode.perFrameMs.avg).toFixed(1),
-      phaseMs: w.encode.phaseMs,
+      reused: w.reused === true,
+      fps: w.encode.perFrameMs
+        ? +(1000 / w.encode.perFrameMs.avg).toFixed(1)
+        : null,
+      phaseMs: w.encode.phaseMs ?? null,
     })),
   }),
 );

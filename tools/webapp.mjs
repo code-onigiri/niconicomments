@@ -341,6 +341,11 @@ async function runEncode(job, cfg) {
     // can simply be deleted (it grows with the number of distinct comments).
     "--sprite-cache",
     join(workDir, "sprite-cache"),
+    // Windows whose content is unchanged reuse the mp4 they produced last time,
+    // so a re-run after a few new comments only re-encodes the windows they land
+    // in.
+    "--segment-cache",
+    join(workDir, "segment-cache"),
   ];
   if (cfg.overlay) args.push("--overlay");
   const child = spawn(node, [...childHeapCap, ...args], {

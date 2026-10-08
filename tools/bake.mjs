@@ -72,6 +72,12 @@ const height = Number(opt.get("height") ?? 1080);
 const background = opt.get("background") ?? "#000000";
 const chunkSize = Number(opt.get("chunk") ?? 100);
 const bundlePath = resolve("dist/bundle.js");
+// Stamped into the bake's metadata: anything that reuses a bake's output (sprite
+// or segment caches) has to know which library produced it.
+const bundleHash = createHash("sha1")
+  .update(readFileSync(bundlePath))
+  .digest("hex")
+  .slice(0, 12);
 const frames = (opt.get("frames") ?? "")
   .split(",")
   .filter((v) => v.length > 0)
@@ -175,6 +181,7 @@ if (pages > 1 && sliceIndex < 0 && !inspect) {
     ),
   );
   const partsManifests = [];
+  const partsMetas = [];
   for (const part of parts) {
     if (part.code !== 0) {
       process.stderr.write(part.err.slice(-2000));
@@ -185,6 +192,9 @@ if (pages > 1 && sliceIndex < 0 && !inspect) {
     }
     partsManifests.push(
       JSON.parse(readFileSync(join(part.dir, "manifest.json"), "utf8")),
+    );
+    partsMetas.push(
+      JSON.parse(readFileSync(join(part.dir, "bake-meta.json"), "utf8")),
     );
   }
 
@@ -216,6 +226,7 @@ if (pages > 1 && sliceIndex < 0 && !inspect) {
   const globalIds = new Map();
   const moves = [];
   const comments = [];
+  const mergedSpriteKeys = [];
   let pngBytes = 0;
   let bakeCpuMs = 0;
   let spanChecked = 0;
@@ -258,6 +269,7 @@ if (pages > 1 && sliceIndex < 0 && !inspect) {
     // A child's stdout is only its stats object (every other message goes to
     // stderr); it is pretty-printed across several lines.
     const childStats = JSON.parse(parts[index].out.trim());
+    mergedSpriteKeys.push(...(partsMetas[index].spriteKeys ?? []));
     bakeCpuMs += childStats.bakeMs ?? 0;
     spanChecked += childStats.spanChecked ?? 0;
     spanMismatch += childStats.spanMismatch ?? 0;
@@ -283,6 +295,10 @@ if (pages > 1 && sliceIndex < 0 && !inspect) {
     frames: head.frames,
   };
   writeFileSync(join(outDir, "manifest.json"), `${JSON.stringify(manifest)}\n`);
+  writeFileSync(
+    join(outDir, "bake-meta.json"),
+    `${JSON.stringify({ bundle: bundleHash, spriteKeys: mergedSpriteKeys })}\n`,
+  );
   for (const part of parts) rmSync(part.dir, { recursive: true, force: true });
 
   const stats = {
@@ -599,10 +615,6 @@ let cacheKnown = null;
 const cacheHash = new Array(prepared.matchesCommentCount).fill(null);
 const cachePath = new Array(prepared.matchesCommentCount).fill(null);
 if (spriteCache) {
-  const bundleHash = createHash("sha1")
-    .update(readFileSync(bundlePath))
-    .digest("hex")
-    .slice(0, 12);
   cacheDir = join(resolve(spriteCache), bundleHash);
   mkdirSync(cacheDir, { recursive: true });
   // One listing instead of a stat per comment: a warm cache has to stay cheap.
@@ -616,6 +628,16 @@ if (spriteCache) {
 }
 const isCached = (index) =>
   cacheHash[index] !== null && cacheKnown.has(`${cacheHash[index]}.png`);
+
+// What each comment is drawn as, hashed. A segment cache needs this to tell
+// whether a window's pixels can change: the manifest carries the geometry, but the
+// text and style live in the library's own key (plus the size it draws at, which
+// moves with the layout).
+const spriteKeyHash = prepared.rasterKeys.map((key) =>
+  key === null || key === undefined
+    ? null
+    : createHash("sha1").update(key).digest("hex").slice(0, 16),
+);
 
 // Sprites: bake in chunks so no single CDP payload gets huge.
 // A `--slice` child rasterises only its share of the window's comments and
@@ -819,6 +841,13 @@ const manifest = {
 // sprite ids back onto the global ones.
 if (sliceIndex >= 0) manifest.spriteKeys = spriteKeys;
 writeFileSync(join(outDir, "manifest.json"), `${JSON.stringify(manifest)}\n`);
+writeFileSync(
+  join(outDir, "bake-meta.json"),
+  `${JSON.stringify({
+    bundle: bundleHash,
+    spriteKeys: spriteKeyHash.slice(sliceFrom, sliceTo),
+  })}\n`,
+);
 
 await browser.close();
 
