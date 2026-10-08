@@ -1,0 +1,62 @@
+[
+  {
+    "id": 1,
+    "vpos": 0,
+    "content": "@コメント禁止",
+    "date": 1532142693,
+    "date_usec": 0,
+    "owner": true,
+    "premium": false,
+    "mail": ["@3"]
+  },
+  {
+    "id": 2,
+    "vpos": 0,
+    "content": "ban中のコメント",
+    "date": 1532142693,
+    "date_usec": 5,
+    "owner": false,
+    "premium": false,
+    "mail": ["naka", "red"]
+  },
+  {
+    "id": 3,
+    "vpos": 300,
+    "content": "ban解除後のコメント",
+    "date": 1532142693,
+    "date_usec": 6,
+    "owner": false,
+    "premium": false,
+    "mail": ["naka", "blue"]
+  },
+  {
+    "id": 4,
+    "vpos": 400,
+    "content": "@逆",
+    "date": 1532142694,
+    "date_usec": 1,
+    "owner": true,
+    "premium": false,
+    "mail": ["@3"]
+  },
+  {
+    "id": 5,
+    "vpos": 400,
+    "content": "逆走するコメント",
+    "date": 1532142694,
+    "date_usec": 7,
+    "owner": false,
+    "premium": false,
+    "mail": ["naka", "green"]
+  },
+  {
+    "id": 6,
+    "vpos": 700,
+    "content": "通常のコメント",
+    "date": 1532142695,
+    "date_usec": 8,
+    "owner": false,
+    "premium": false,
+    "mail": ["naka"]
+  }
+]
