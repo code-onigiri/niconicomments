@@ -425,17 +425,33 @@ const prepared = await page.evaluate(
       }
     }
 
+    const config = nico.ctx.config;
+    const viewportOffset = nico.ctx.viewport?.offsetX ?? 0;
+    const movableSpeed = (c) =>
+      (config.commentDrawRange +
+        c.comment.width * config.nakaCommentSpeedOffset) /
+      (c.comment.long + 100);
+    // Match the movable timeline's viewport extension in utils/comment.ts.
+    const viewportFrames = (c) => {
+      const speed = movableSpeed(c);
+      if (viewportOffset <= 0 || !Number.isFinite(speed) || speed <= 0) {
+        return 0;
+      }
+      return Math.min(120 * 100, Math.ceil(viewportOffset / speed));
+    };
     // tStart/tEnd replication (utils/comment.ts process*Comment loops) + check.
     const beforeVpos = (c) =>
       Math.round(-288 / ((1632 + c.comment.width) / (c.comment.long + 125))) -
       100;
-    const span = (c) =>
-      c.loc === "naka"
-        ? {
-            tStart: c.comment.vpos + beforeVpos(c),
-            tEnd: c.comment.vpos + c.comment.long + 125,
-          }
-        : { tStart: c.comment.vpos, tEnd: c.comment.vpos + c.comment.long };
+    const span = (c) => {
+      const { vpos, long } = c.comment;
+      if (c.loc !== "naka") return { tStart: vpos, tEnd: vpos + long };
+      const extension = viewportFrames(c);
+      return {
+        tStart: vpos + beforeVpos(c) - extension,
+        tEnd: vpos + long + 125 + extension,
+      };
+    };
 
     let spanChecked = 0;
     let spanMismatch = 0;
@@ -465,16 +481,16 @@ const prepared = await page.evaluate(
       }
     }
 
-    const config = nico.ctx.config;
     const liveOpacity = utils.getConfig(config.contextFillLiveOpacity, false);
     // The library lays comments out in *config* space (canvasWidth/Height,
     // 1920x1080 by default) and draws them through a renderer scale transform when
     // the canvas is smaller. Sprites are rasterised 1:1 in config space, so the
     // compositor has to apply the same transform: the manifest is emitted in canvas
     // space, with sprite.w/h being the *drawn* size of the config-sized sprite file.
+    const scale = h / config.canvasHeight;
     const configScale = {
-      x: w / config.canvasWidth,
-      y: h / config.canvasHeight,
+      x: scale,
+      y: scale,
       configWidth: config.canvasWidth,
       configHeight: config.canvasHeight,
     };
@@ -497,14 +513,10 @@ const prepared = await page.evaluate(
         tStart: s.tStart,
         tEnd: s.tEnd,
         x0:
-          utils.getPosX(c.comment, c.comment.vpos, config, false) *
-          configScale.x,
-        vx: isNaka
-          ? ((config.commentDrawRange +
-              c.comment.width * config.nakaCommentSpeedOffset) /
-              (c.comment.long + 100)) *
-            configScale.x
-          : 0,
+          (utils.getPosX(c.comment, c.comment.vpos, config, false) +
+            viewportOffset) *
+          scale,
+        vx: isNaka ? movableSpeed(c) * scale : 0,
         w: c.comment.width * configScale.x,
         h: c.comment.height * configScale.y,
         rectY: c.posY * configScale.y,
