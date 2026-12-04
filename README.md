@@ -1,18 +1,69 @@
-# [niconicomments](https://xpadev.net/niconicomments/)
+# niconicomments — コメント付き動画の書き出し
 
-[![GitHub license](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/xpadev-net/niconicomments/blob/master/LICENSE)
-[![CodeQL](https://github.com/xpadev-net/niconicomments/actions/workflows/codeql-analysis.yml/badge.svg?branch=master)](https://github.com/xpadev-net/niconicomments/actions/workflows/codeql-analysis.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[[English](https://github.com/xpadev-net/niconicomments/blob/develop/README.en.md)]
+[English (library documentation)](README.en.md) · [元のライブラリ](https://github.com/xpadev-net/niconicomments) · [API リファレンス](https://xpadev-net.github.io/niconicomments/) · [描画デモ](https://xpadev-net.github.io/niconicomments/sample/)
 
-ニコニコ動画の公式プレイヤー互換の高パフォーマンスなコメント描画ライブラリ  
-High peformance High compatibility comment drawing library  
-Reference： https://xpadev-net.github.io/niconicomments/  
-Github： https://github.com/xpadev-net/niconicomments  
-npm： https://www.npmjs.com/package/@xpadev-net/niconicomments
+[niconicomments](https://github.com/xpadev-net/niconicomments) のフォークです。手元の動画とコメント JSON を読み込み、ニコニコ風のコメントを焼き込んだ MP4 を書き出せます。動画ファイルは自分で用意してください。このツールは動画をダウンロードしません。
 
+## セットアップ（Linux）
 
-## Installation
+- Node.js 22 以上、pnpm、Rust（Cargo）
+- FFmpeg（`ffmpeg` と `ffprobe` が `PATH` にあること）
+- Vulkan が使える GPU とドライバー
+
+```bash
+git clone https://github.com/code-onigiri/niconicomments.git
+cd niconicomments
+pnpm install --frozen-lockfile
+pnpm build
+pnpm exec playwright install chromium
+cargo build --locked --release --manifest-path tools/compositor/Cargo.toml
+```
+
+Chromium のシステム依存ライブラリが不足している場合は、対応する Linux 環境で `pnpm exec playwright install --with-deps chromium` を実行してください。システムの Chromium を使う場合は、環境変数 `BAKE_CHROMIUM` に実行ファイルのパスを指定できます。
+
+## ブラウザで使う
+
+```bash
+node tools/webapp.mjs
+```
+
+[http://127.0.0.1:8123/](http://127.0.0.1:8123/) を開き、手元の動画とコメント JSON を指定します。1 フレームをプレビューしてから「全体を合成」を実行すると、結果をダウンロードできます。FFmpeg が `alpha_mode` に対応していない場合は、画面の `overlay` を `off` にしてください。出力や実行履歴は `/tmp/nico-webapp` に保存されます（`--work <ディレクトリ>` で変更可）。
+
+この画面は自分の PC で使うためのものです。インターネットには公開しないでください。
+
+## コマンドラインで使う
+
+リポジトリのルートで実行します。`video.mp4` と `comments.json` は手元のファイルのパスに置き換えてください。コメント JSON は下記の取得ツールの出力や、ライブラリの `formatted` 形式などが使えます。
+
+```bash
+node tools/encode-windowed.mjs \
+  --input video.mp4 --data comments.json \
+  --bake-dir "$(mktemp -d)" --output out.mp4
+```
+
+コメントの描画には Chromium 上で動く niconicomments を使い、合成には Rust のコンポジタ（wgpu）を使います。入力動画に音声があれば、最初の音声トラックを再エンコードせずに出力へコピーします。
+
+### ニコニコからコメントを取得する
+
+```bash
+node tools/fetch-comments.mjs --video sm9 --recent-only --out "$HOME/nico-comments"
+```
+
+この例では `$HOME/nico-comments/sm9.json` が生成されます。過去ログを取得するには `--recent-only` を外し、ログイン済みの `user_session` を `NICONICO_SESSION` または `--session-file` で渡してください。中断した場合は同じ出力先で再実行すると続きから取得できます。セッション情報は共有したり Git に追加したりしないでください。
+
+## 描画ライブラリとして使う
+
+動画への焼き込みが不要なら、元のライブラリを [npm](https://www.npmjs.com/package/@xpadev-net/niconicomments) からインストールできます。
+
+```bash
+npm install @xpadev-net/niconicomments
+```
+
+```javascript
+import NiconiComments from "@xpadev-net/niconicomments";
+```
 
 CDN から読み込む場合は、可変エイリアスではなく固定バージョンを指定してください。
 
@@ -20,19 +71,7 @@ CDN から読み込む場合は、可変エイリアスではなく固定バー�
 <script src="https://cdn.jsdelivr.net/npm/@xpadev-net/niconicomments@0.5.0/dist/bundle.js"></script>
 ```
 
-or
-
-```shell
-npm i @xpadev-net/niconicomments
-```
-
-npm で読み込む場合:
-
-```javascript
-import NiconiComments from "@xpadev-net/niconicomments";
-```
-
-## Examples
+### 動画に合わせて Canvas に描画する
 
 ```javascript
 const canvas = document.getElementById("canvas");
@@ -77,37 +116,12 @@ document.addEventListener("visibilitychange", () => {
 });
 ```
 
-## オフライン合成（コメントを焼き込んだ動画を作る）
+## 長い動画を繰り返し書き出す場合
 
-`tools/` に、動画とコメントを合成して mp4 を書き出すツールがあります（ブラウザ再生ではなく一括書き出し用）。コメントの描画は Chromium 上のこのライブラリ自身が行うため、出力はプレイヤーと同一です。
+- 同じ `--bake-dir` を指定すると、入力条件が変わらない限り描画済みのデータを再利用します。強制的に描画し直すには `--rebake` を使います。
+- `--sprite-cache <dir>` は描画済みのコメント画像、`--segment-cache <dir>` は内容が変わらない動画の区間を再利用します。ローカル UI ではどちらも自動で使われます。
+- メモリが足りない場合は `--jobs` で並列数を、`--window` で一度に処理するフレーム数を減らしてください。
 
-必要なもの: Node.js、Chromium（`BAKE_CHROMIUM`）、ffmpeg、Vulkan（wgpu 用）
+## ライセンスと利用上の注意
 
-```bash
-node tools/bake.mjs --data comments.json --out /tmp/bake --from 0 --to 86300
-cd tools/compositor && cargo build --release
-node tools/encode-windowed.mjs --manifest /tmp/bake/manifest.json \
-  --input video.mp4 --output out.mp4 --overlay
-```
-
-スプライトの PNG 圧縮は Chromium のページで1スレッドなので、`bake.mjs` に `--pages N` を渡すと複数の Chromium に分けて焼き、マージします（`encode-windowed.mjs` が既定で `min(3, CPUコア数-2)` を渡します。マージ結果は1ページで焼いたものとマニフェスト・PNG とも**バイト単位で同一**です）。`--seed N` を渡すと飽和時の配置を固定でき、同じ入力のベイクをバイト単位で比較できます。`--sprite-cache <dir>` を渡すと焼いたスプライトを再利用するので、コメントを少し足して焼き直す場合の2回目以降は数十秒で終わります（スプライトはコメントの文字とスタイルだけで決まるため、レイアウトがずれても再利用できます。鍵はライブラリのキー＋描画サイズで、`dist/bundle.js` のハッシュごとに分けるのでライブラリを更新すると自動で無効化されます。webapp は `ワークディレクトリ/sprite-cache` を使い、消せば作り直します）。`--segment-cache <dir>` は同じ考え方を合成側に広げたもので、内容が変わっていない窓は前回の mp4 をそのまま使います（窓の見た目＝コメントの位置情報＋各コメントが何として描かれるか、に加えて動画・設定・コンポジタとライブラリの同一性を鍵にします。`bake-meta.json` の `spriteKeys` が無いと、同じ大きさのまま文字だけ変わったコメントを見逃すため、無い場合は使いません）。webapp は `ワークディレクトリ/segment-cache` を使います。
-
-コメントは `tools/fetch-comments.mjs` でニコニコから取得できます（過去ログ対応。過去ログはログイン済みの `user_session` cookie が必要で、`NICONICO_SESSION` か `--session-file` で渡します。少量ずつ取得し、途中で止めても続きから再開します。セッションが切れると (EXPIRED_TOKEN/UNAUTHORIZED) その場で中断するので、cookie を更新して同じコマンドを再実行してください）。取得・復元・一覧表示はログをストリーミング処理するのでメモリ使用量は一定です（数百万件でも数十MB）。エンコードは 1ウィンドウのスプライト量が上限（`--sprite-budget-gb`、既定 0.75GB）とメモリ予算（既定・上限とも **RAMの70%**）を超えないよう `--window` を自動で縮小し、その旨を警告します。コンポジタは1ウィンドウのスプライトを1つのテクスチャ配列にまとめるため、内蔵GPUでは大きすぎるウィンドウがドライバごと落とします（Intel Iris Xe 実測: 4.75GB/ウィンドウで失敗、1.05〜2.5GBは成功）。webapp が起動するツールにも CPU 側のヒープ上限（RAMの70%）を付けています。ベイクは入力（コメントJSON・キャンバス・vpos範囲）が前回と同じなら自動で再利用します（焼き直すには `--rebake`、既存の結果を使うなら `--manifest`）。
-
-```bash
-node tools/fetch-comments.mjs --video sm9 --out ~/comments --max 20000
-```
-
-`node tools/webapp.mjs` でローカルUI（コメント取得、フレームのプレビューと画素一致の確認、実行、ダウンロード）が使えます。取得が終わるとその結果がコメントJSON欄に自動で入り（別のデータで合成してしまう事故を防ぎます）、実行履歴（完了・失敗・中止・中断）も一覧でき、出力はジョブディレクトリに残ります（中断した取得は一覧の「再開」で続きから（同じ実行のまま件数が増えていきます）。中断時点までのコメントは一覧の「使う」でそのままコメントJSONとして使えます（`.jsonl` から `.json` を復元します）。`tools/pixel-gate.mjs` は合成結果をライブラリ自身の描画と比較します（実データで差分0）。
-
-画面が飽和した場合、ライブラリは固定コメントの位置を `Math.random()` で決めるためインスタンスごとに配置が変わります。このパイプラインは `--seed 1` で配置を固定するので、同じ入力なら同じ出力になり、焼き直しても内容が変わっていない窓は再利用できます（`--seed 0` でライブラリ本来のランダム配置、`--seed N` で別の固定配置）。
-
-## Sample
-
-[サンプル](https://xpadev-net.github.io/niconicomments/sample/)
-
-
-### このライブラリを使用される方へ
-
-このライブラリを使用するかどうかに関わらず、リアルタイムでコメントを取得、画面を描画、コメントの投稿という一連の流れを実装した場合、ニコニコの特許を侵害する可能性があります  
-詳しくはこちら[ニコニコが保有する特許について](https://github.com/xpadev-net/niconicomments/blob/develop/ABOUT_PATENT.md)を参照してください
+[MIT ライセンス](LICENSE)です。動画やコメントの利用・公開にあたっては、権利者の許諾やサービスの利用規約を確認してください。リアルタイムでのコメント取得・描画・投稿を組み合わせた機能を実装する場合は、[ニコニコが保有する特許について](ABOUT_PATENT.md)も参照してください。
